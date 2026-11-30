@@ -1,0 +1,5 @@
+imap-tools>=1.5.0
+html2text>=2024.2.26
+anthropic>=0.40.0
+pyyaml>=6.0
+python-dotenv>=1.0.0

@@ -1,0 +1,17 @@
+# Modèle (surchargeable par MODEL dans .env).
+# Haiku 4.5 = très peu cher pour démarrer ; passer à claude-sonnet-4-5 si besoin.
+model: claude-haiku-4-5-20251001
+
+newsletters:
+  # Expéditeurs à inclure même sans en-tête List-Unsubscribe (rare).
+  extra_senders: []
+
+# Sources traitées en édition HEBDOMADAIRE, pas dans le digest quotidien.
+# Le job quotidien les sort de la boîte vers le label `label` (il ne les digère pas) ;
+# le job --weekly lit ce label et en fait une édition. Correspondance par sous-chaîne
+# de l'adresse d'expéditeur (insensible à la casse).
+weekly:
+  label: "zeteo"
+  title: "Zeteo of the week"
+  sources:
+    - "zeteo"

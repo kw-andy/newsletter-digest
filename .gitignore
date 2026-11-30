@@ -1,0 +1,6 @@
+# Secrets & runtime state — never commit
+.env
+data/
+_email-version-backup/
+__pycache__/
+*.pyc

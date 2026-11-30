@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Pipeline de condensé de newsletters → post Jekyll pour thread.just-go.dev.
+
+Deux modes :
+  (défaut)   digest QUOTIDIEN : lit INBOX, condense, publie, archive les originaux.
+             Les sources "weekly" (ex. Zeteo) sont écartées du quotidien et rangées
+             sous un label Gmail pour l'édition hebdo.
+  --weekly   digest HEBDO : lit le label des sources weekly, condense en une édition
+             "Zeteo of the week", archive les originaux.
+
+Basé sur le pipeline d'Andy (Docker + imap-tools + SDK anthropic + état SQLite).
+"""
+
+import argparse
+import json
+import logging
+import os
+import re
+import sqlite3
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import yaml
+from dotenv import load_dotenv
+from html2text import HTML2Text
+from imap_tools import MailBox, AND, MailMessageFlags
+from anthropic import Anthropic
+
+MAX_TEXT_CHARS = 3000
+MAX_MAILS = 60
+DATA_DIR = Path("/app/data")
+STATE_DB = DATA_DIR / "state.db"
+POSTS_DIR = Path("/app/site/_posts")
+CONFIG_FILE = Path(__file__).parent / "config.yaml"
+PROMPT_FILE = Path(__file__).parent / "prompt.txt"
+
+_MONTHS = ["", "January", "February", "March", "April", "May", "June", "July",
+           "August", "September", "October", "November", "December"]
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger(__name__)
+
+
+def init_db(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    conn.execute("CREATE TABLE IF NOT EXISTS processed "
+                 "(uid TEXT PRIMARY KEY, processed_at TEXT NOT NULL)")
+    conn.commit()
+    return conn
+
+
+def find_folder(mailbox, flag):
+    for folder in mailbox.folder.list():
+        if flag in (folder.flags or []):
+            return folder.name
+    return None
+
+
+def is_newsletter(msg, extra_senders):
+    headers = {k.lower(): v for k, v in msg.headers.items()}
+    if "list-unsubscribe" in headers:
+        return True
+    sender = (msg.from_ or "").lower()
+    return any(s in sender for s in extra_senders)
+
+
+def matches_weekly(msg, weekly_sources):
+    sender = (msg.from_ or "").lower()
+    return any(s in sender for s in weekly_sources)
+
+
+def source_name(msg):
+    name = (msg.from_values.name if msg.from_values else "") or ""
+    if " - " in name:
+        name = name.split(" - ", 1)[0]
+    name = name.strip()
+    if name:
+        return name
+    addr = (msg.from_ or "")
+    return addr.split("@", 1)[1] if "@" in addr else (addr or "Unknown source")
+
+
+_CANON_RE = re.compile(r"View this post on the web at\s+(https?://\S+)", re.I)
+
+
+def extract_text(msg):
+    raw = ""
+    if msg.text and msg.text.strip():
+        raw = msg.text
+    elif msg.html:
+        h = HTML2Text()
+        h.ignore_links = True
+        h.ignore_images = True
+        raw = h.handle(msg.html)
+    return raw[:MAX_TEXT_CHARS]
+
+
+def canonical_url(msg):
+    for body in (msg.text or "", msg.html or ""):
+        m = _CANON_RE.search(body)
+        if m:
+            return m.group(1).rstrip(">).,")
+    return ""
+
+
+def _extract_json(raw):
+    raw = raw.strip()
+    fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", raw, re.S)
+    if fence:
+        raw = fence.group(1)
+    start = raw.find("{")
+    if start == -1:
+        raise ValueError("Pas de JSON dans la réponse du modèle")
+    depth = 0
+    for i in range(start, len(raw)):
+        if raw[i] == "{":
+            depth += 1
+        elif raw[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return json.loads(raw[start:i + 1])
+    raise ValueError("JSON non équilibré")
+
+
+def generate_edition(items, model, prompt_tpl, date_label, api_key):
+    sections = []
+    for i, it in enumerate(items, 1):
+        head = f"--- Newsletter {i} ---\nSource : {it['source']}\nSujet : {it['subject']}"
+        if it.get("url"):
+            head += f"\nLien canonique : {it['url']}"
+        sections.append(f"{head}\nContenu :\n{it['text']}")
+    prompt = (prompt_tpl
+              .replace("{count}", str(len(items)))
+              .replace("{date}", date_label)
+              .replace("{newsletters}", "\n\n".join(sections)))
+    client = Anthropic(api_key=api_key, timeout=120.0, max_retries=2)
+    msg = client.messages.create(model=model, max_tokens=2000,
+                                 messages=[{"role": "user", "content": prompt}])
+    text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
+    data = _extract_json(text)
+    out = []
+    for it in data.get("items", []):
+        if isinstance(it, dict) and it.get("title"):
+            out.append({"source": str(it.get("source", "")).strip(),
+                        "title": str(it.get("title", "")).strip(),
+                        "url": str(it.get("url", "")).strip(),
+                        "why": str(it.get("why", "")).strip()})
+    return {"lede": str(data.get("lede", "")).strip(), "items": out}
+
+
+def _yaml_q(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def render_post(title, lede, items):
+    out = ["---", "layout: edition", f"title: {_yaml_q(title)}"]
+    if lede:
+        out.append(f"lede: {_yaml_q(lede)}")
+    out.append("items:")
+    for it in items:
+        out.append(f"  - source: {_yaml_q(it.get('source', ''))}")
+        out.append(f"    title: {_yaml_q(it.get('title', ''))}")
+        if it.get("url"):
+            out.append(f"    url: {_yaml_q(it['url'])}")
+        if it.get("why"):
+            out.append(f"    why: {_yaml_q(it['why'])}")
+    out += ["---", ""]
+    return "\n".join(out)
+
+
+def collect(mb, extra_senders, done=None):
+    """Lit les non-lus du dossier courant, renvoie [(msg, item)] pour les newsletters."""
+    result = []
+    for msg in mb.fetch(AND(seen=False), mark_seen=False):
+        if len(result) >= MAX_MAILS:
+            break
+        uid = str(msg.uid)
+        if done is not None and uid in done:
+            continue
+        if not is_newsletter(msg, extra_senders):
+            continue
+        text = extract_text(msg)
+        if not text.strip():
+            log.warning("Texte vide pour %r, ignoré", msg.subject)
+            continue
+        result.append((msg, {"source": source_name(msg), "subject": msg.subject or "(no subject)",
+                             "url": canonical_url(msg), "text": text}))
+        log.info("  + %r (%s)", msg.subject, msg.from_)
+    return result
+
+
+def run_weekly(mb, config, model, prompt_tpl, api_key, dry_run):
+    label = config["weekly"]["label"]
+    title_base = config["weekly"].get("title", f"{label.capitalize()} of the week")
+    try:
+        mb.folder.set(label)
+    except Exception:
+        log.error("Label %r introuvable — rien à faire.", label)
+        return
+    collected = collect(mb, set())
+    if not collected:
+        log.info("Aucun mail hebdo (%s) non lu — pas d'édition.", label)
+        return
+    uids = [str(m.uid) for m, _ in collected]
+    items = [it for _, it in collected]
+
+    today = datetime.now()
+    date_label = f"{_MONTHS[today.month]} {today.day}, {today.year}"
+    title = f"{title_base} — {_MONTHS[today.month]} {today.day}"
+    post_path = POSTS_DIR / f"{today:%Y-%m-%d}-{label}-week.md"
+
+    log.info("%d mail(s) hebdo, condensation…", len(items))
+    edition = generate_edition(items, model, prompt_tpl, date_label, api_key)
+    if not edition["items"]:
+        log.info("Rien de marquant pour l'hebdo.")
+        return
+    post = render_post(title, edition["lede"], edition["items"])
+    if dry_run:
+        log.info("=== DRY RUN (weekly) — %s ===\n%s\n=== FIN ===", post_path.name, post)
+        return
+    POSTS_DIR.mkdir(parents=True, exist_ok=True)
+    post_path.write_text(post, encoding="utf-8")
+    log.info("Post hebdo écrit : %s (%d items)", post_path, len(edition["items"]))
+    all_mail = find_folder(mb, "\\All") or "[Gmail]/All Mail"
+    mb.flag(uids, MailMessageFlags.SEEN, True)
+    mb.move(uids, all_mail)
+    log.info("%d message(s) hebdo archivé(s).", len(uids))
+
+
+def run_daily(mb, config, model, prompt_tpl, api_key, dry_run, conn):
+    extra_senders = {s.lower() for s in config.get("newsletters", {}).get("extra_senders", [])}
+    weekly_sources = [s.lower() for s in config.get("weekly", {}).get("sources", [])]
+    weekly_label = config.get("weekly", {}).get("label")
+    done = {row[0] for row in conn.execute("SELECT uid FROM processed")}
+
+    collected = collect(mb, extra_senders, done)
+    daily, weekly_uids = [], []
+    for msg, item in collected:
+        if weekly_sources and matches_weekly(msg, weekly_sources):
+            weekly_uids.append(str(msg.uid))
+        else:
+            daily.append((str(msg.uid), item))
+
+    # Ranger les sources hebdo sous leur label (hors boîte, non lues → pour --weekly).
+    if weekly_uids and weekly_label and not dry_run:
+        try:
+            mb.move(weekly_uids, weekly_label)
+            log.info("%d message(s) rangé(s) sous le label %r (édition hebdo).",
+                     len(weekly_uids), weekly_label)
+        except Exception as e:
+            log.warning("Impossible de ranger sous %r (%s) — laissés en boîte.", weekly_label, e)
+
+    if not daily:
+        log.info("Aucune newsletter quotidienne aujourd'hui — pas d'édition.")
+        return
+
+    uids = [u for u, _ in daily]
+    items = [it for _, it in daily]
+    today = datetime.now()
+    date_label = f"{_MONTHS[today.month]} {today.day}, {today.year}"
+    title = f"Edition of {_MONTHS[today.month]} {today.day}"
+    post_path = POSTS_DIR / f"{today:%Y-%m-%d}-edition.md"
+
+    log.info("%d newsletter(s), condensation (%s)…", len(items), model)
+    edition = generate_edition(items, model, prompt_tpl, date_label, api_key)
+    if not edition["items"]:
+        log.info("L'éditeur n'a rien retenu de marquant — pas d'édition.")
+        return
+    post = render_post(title, edition["lede"], edition["items"])
+    if dry_run:
+        log.info("=== DRY RUN — %s ===\n%s\n=== FIN ===", post_path.name, post)
+        return
+    POSTS_DIR.mkdir(parents=True, exist_ok=True)
+    post_path.write_text(post, encoding="utf-8")
+    log.info("Post écrit : %s (%d items)", post_path, len(edition["items"]))
+    all_mail = find_folder(mb, "\\All") or "[Gmail]/All Mail"
+    mb.flag(uids, MailMessageFlags.SEEN, True)
+    mb.move(uids, all_mail)
+    log.info("%d message(s) archivé(s).", len(uids))
+    now = datetime.now(timezone.utc).isoformat()
+    conn.executemany("INSERT OR IGNORE INTO processed VALUES (?, ?)", [(u, now) for u in uids])
+    conn.commit()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--weekly", action="store_true", help="édition hebdo des sources weekly")
+    parser.add_argument("--dry-run", action="store_true", help="n'écrit/ archive rien")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+    if args.verbose:
+        logging.getLogger().setLevel(logging.DEBUG)
+
+    load_dotenv()
+    with open(CONFIG_FILE) as f:
+        config = yaml.safe_load(f)
+    with open(PROMPT_FILE) as f:
+        prompt_tpl = f.read()
+
+    gmail_user = os.environ["GMAIL_USER"]
+    gmail_pass = os.environ["GMAIL_APP_PASSWORD"]
+    api_key = os.environ["ANTHROPIC_API_KEY"]
+    model = os.environ.get("MODEL") or config.get("model", "claude-haiku-4-5-20251001")
+    if "/" in model:
+        model = model.split("/", 1)[1]
+
+    conn = init_db(STATE_DB)
+    with MailBox("imap.gmail.com", timeout=180).login(gmail_user, gmail_pass) as mb:
+        log.info("IMAP connecté (%s)", "weekly" if args.weekly else "daily")
+        if args.weekly:
+            run_weekly(mb, config, model, prompt_tpl, api_key, args.dry_run)
+        else:
+            run_daily(mb, config, model, prompt_tpl, api_key, args.dry_run, conn)
+    log.info("Pipeline terminé.")
+
+
+if __name__ == "__main__":
+    main()
