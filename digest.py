@@ -83,6 +83,26 @@ def source_name(msg):
 
 
 _CANON_RE = re.compile(r"View this post on the web at\s+(https?://\S+)", re.I)
+_HREF_RE = re.compile(r"<a\b[^>]*?href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", re.I | re.S)
+_WEBVIEW_RE = re.compile(r"browser|navigateur|web.?version|version (web|en ligne)|en ligne|"
+                         r"online|view (it|this|on)|read (it |this |the )?on|lire dans l", re.I)
+_SUBSTACK_APP_RE = re.compile(r"https://open\.substack\.com/pub/([\w-]+)/p/([\w-]+)")
+_POST_RE = re.compile(r"https?://[\w.-]+/p/[\w-]+")
+# Liens de tracking / redirection : propres à l'abonné, jamais publiés.
+_TRACKING_RE = re.compile(r"click|track|redirect|/ls/|/mk/cl/|civicrm|link\.mail|//url\d|"
+                          r"list-manage|sendgrid|mailgun|/c/", re.I)
+
+
+def _clean(url):
+    """URL publiable : sans query/fragment, ou None si lien de tracking."""
+    url = url.strip().rstrip(">).,")
+    m = _SUBSTACK_APP_RE.match(url)
+    if m:
+        return f"https://{m.group(1)}.substack.com/p/{m.group(2)}"
+    url = url.split("#", 1)[0].split("?", 1)[0]   # la query porte souvent l'id d'abonné
+    if not url.startswith("http") or _TRACKING_RE.search(url):
+        return None
+    return url
 
 
 def extract_text(msg):
@@ -98,10 +118,26 @@ def extract_text(msg):
 
 
 def canonical_url(msg):
+    """Lien public vers la newsletter (version web), sans paramètres de tracking."""
     for body in (msg.text or "", msg.html or ""):
         m = _CANON_RE.search(body)
-        if m:
-            return m.group(1).rstrip(">).,")
+        if m and _clean(m.group(1)):
+            return _clean(m.group(1))
+    for href, label in _HREF_RE.findall(msg.html or ""):
+        label = re.sub(r"<[^>]+>", " ", label)
+        if _WEBVIEW_RE.search(label) or _SUBSTACK_APP_RE.match(href):
+            url = _clean(href)
+            if url:
+                return url
+    # Dernier recours : lien direct vers un post (format /p/<slug> : Substack, Beehiiv, Ghost).
+    # On n'accepte que le domaine de l'expéditeur (pas un article d'un autre site cité).
+    sender = re.sub(r"[^a-z0-9]", "", (msg.from_ or "").lower())
+    for href in _POST_RE.findall((msg.text or "") + (msg.html or "")):
+        url = _clean(href)
+        host = url.split("/")[2].lower() if url else ""
+        label = re.sub(r"[^a-z0-9]", "", re.sub(r"^www\.", "", host).split(".")[0])
+        if url and len(label) >= 4 and label in sender:
+            return url
     return ""
 
 
@@ -113,15 +149,11 @@ def _extract_json(raw):
     start = raw.find("{")
     if start == -1:
         raise ValueError("Pas de JSON dans la réponse du modèle")
-    depth = 0
-    for i in range(start, len(raw)):
-        if raw[i] == "{":
-            depth += 1
-        elif raw[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return json.loads(raw[start:i + 1])
-    raise ValueError("JSON non équilibré")
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(raw[start:])
+    except json.JSONDecodeError as e:
+        raise ValueError(f"JSON invalide : {e}") from e
+    return obj
 
 
 def generate_edition(items, model, prompt_tpl, date_label, api_key):
@@ -138,10 +170,20 @@ def generate_edition(items, model, prompt_tpl, date_label, api_key):
               .replace("{date}", date_label)
               .replace("{newsletters}", "\n\n".join(sections)))
     client = Anthropic(api_key=api_key, timeout=300.0, max_retries=2)
-    msg = client.messages.create(model=model, max_tokens=min(16000, 1000 + 250 * len(items)),
-                                 messages=[{"role": "user", "content": prompt}])
-    text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
-    data = _extract_json(text)
+    for attempt in (1, 2):
+        msg = client.messages.create(model=model, max_tokens=min(16000, 1000 + 450 * len(items)),
+                                     messages=[{"role": "user", "content": prompt}])
+        text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
+        try:
+            data = _extract_json(text)
+            break
+        except ValueError:
+            if attempt == 1:
+                log.warning("Réponse inexploitable (stop_reason=%s), nouvel essai…", msg.stop_reason)
+                continue
+            log.error("Réponse inexploitable (stop_reason=%s, %d tokens de sortie). Fin du texte :\n%s",
+                      msg.stop_reason, msg.usage.output_tokens, text[-1500:])
+            raise
     out = []
     for it in data.get("items", []):
         if isinstance(it, dict) and it.get("title"):
@@ -149,6 +191,8 @@ def generate_edition(items, model, prompt_tpl, date_label, api_key):
                         "title": str(it.get("title", "")).strip(),
                         "url": str(it.get("url", "")).strip(),
                         "why": str(it.get("why", "")).strip()})
+    # Les promos en fin d'édition, quoi qu'ait fait le modèle (tri stable : l'ordre est gardé).
+    out.sort(key=lambda it: it["why"].startswith("**Promo"))
     return {"lede": str(data.get("lede", "")).strip(), "items": out}
 
 
