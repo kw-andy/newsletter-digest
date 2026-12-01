@@ -1,6 +1,6 @@
 # Modèle (surchargeable par MODEL dans .env).
-# Haiku 4.5 = très peu cher pour démarrer ; passer à claude-sonnet-4-5 si besoin.
-model: claude-haiku-4-5-20251001
+# Haiku 5.5 = très peu cher (0,10 $/0,50 $ par M tokens sous 100k tokens de prompt).
+model: claude-haiku-5-5
 
 newsletters:
   # Expéditeurs à inclure même sans en-tête List-Unsubscribe (rare).

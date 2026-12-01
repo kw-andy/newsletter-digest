@@ -26,7 +26,8 @@ from html2text import HTML2Text
 from imap_tools import MailBox, AND, MailMessageFlags
 from anthropic import Anthropic
 
-MAX_TEXT_CHARS = 3000
+MAX_TEXT_CHARS = 10000      # par newsletter
+MAX_PROMPT_CHARS = 300000   # plafond global (reste sous les 100k tokens de Haiku 5.5)
 MAX_MAILS = 60
 DATA_DIR = Path("/app/data")
 STATE_DB = DATA_DIR / "state.db"
@@ -124,18 +125,20 @@ def _extract_json(raw):
 
 
 def generate_edition(items, model, prompt_tpl, date_label, api_key):
+    # Plafond global : si trop de mails (jour de rattrapage), on réduit la part de chacun.
+    per_item = min(MAX_TEXT_CHARS, MAX_PROMPT_CHARS // max(len(items), 1))
     sections = []
     for i, it in enumerate(items, 1):
         head = f"--- Newsletter {i} ---\nSource : {it['source']}\nSujet : {it['subject']}"
         if it.get("url"):
             head += f"\nLien canonique : {it['url']}"
-        sections.append(f"{head}\nContenu :\n{it['text']}")
+        sections.append(f"{head}\nContenu :\n{it['text'][:per_item]}")
     prompt = (prompt_tpl
               .replace("{count}", str(len(items)))
               .replace("{date}", date_label)
               .replace("{newsletters}", "\n\n".join(sections)))
-    client = Anthropic(api_key=api_key, timeout=120.0, max_retries=2)
-    msg = client.messages.create(model=model, max_tokens=2000,
+    client = Anthropic(api_key=api_key, timeout=300.0, max_retries=2)
+    msg = client.messages.create(model=model, max_tokens=min(16000, 1000 + 250 * len(items)),
                                  messages=[{"role": "user", "content": prompt}])
     text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
     data = _extract_json(text)
@@ -301,7 +304,7 @@ def main():
     gmail_user = os.environ["GMAIL_USER"]
     gmail_pass = os.environ["GMAIL_APP_PASSWORD"]
     api_key = os.environ["ANTHROPIC_API_KEY"]
-    model = os.environ.get("MODEL") or config.get("model", "claude-haiku-4-5-20251001")
+    model = os.environ.get("MODEL") or config.get("model", "claude-haiku-5-5")
     if "/" in model:
         model = model.split("/", 1)[1]
 
