@@ -156,27 +156,31 @@ def _extract_json(raw):
     return obj
 
 
-def generate_edition(items, model, prompt_tpl, date_label, api_key):
+def _build_prompt(prompt_tpl, items, numbers, date_label):
+    """Prompt pour les newsletters `numbers` (numéros 1-based d'origine, conservés)."""
     # Plafond global : si trop de mails (jour de rattrapage), on réduit la part de chacun.
-    per_item = min(MAX_TEXT_CHARS, MAX_PROMPT_CHARS // max(len(items), 1))
+    per_item = min(MAX_TEXT_CHARS, MAX_PROMPT_CHARS // max(len(numbers), 1))
     sections = []
-    for i, it in enumerate(items, 1):
+    for i in numbers:
+        it = items[i - 1]
         head = f"--- Newsletter {i} ---\nSource : {it['source']}\nSujet : {it['subject']}"
         if it.get("url"):
             head += f"\nLien canonique : {it['url']}"
         sections.append(f"{head}\nContenu :\n{it['text'][:per_item]}")
-    prompt = (prompt_tpl
-              .replace("{count}", str(len(items)))
-              .replace("{date}", date_label)
-              .replace("{newsletters}", "\n\n".join(sections)))
-    client = Anthropic(api_key=api_key, timeout=300.0, max_retries=2)
+    return (prompt_tpl
+            .replace("{count}", str(len(numbers)))
+            .replace("{date}", date_label)
+            .replace("{newsletters}", "\n\n".join(sections)))
+
+
+def _ask(client, model, prompt, n):
+    """Un appel au modèle → dict JSON ; un nouvel essai si la réponse est inexploitable."""
     for attempt in (1, 2):
-        msg = client.messages.create(model=model, max_tokens=min(16000, 1000 + 450 * len(items)),
+        msg = client.messages.create(model=model, max_tokens=min(16000, 1000 + 450 * n),
                                      messages=[{"role": "user", "content": prompt}])
         text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
         try:
-            data = _extract_json(text)
-            break
+            return _extract_json(text)
         except ValueError:
             if attempt == 1:
                 log.warning("Réponse inexploitable (stop_reason=%s), nouvel essai…", msg.stop_reason)
@@ -184,15 +188,48 @@ def generate_edition(items, model, prompt_tpl, date_label, api_key):
             log.error("Réponse inexploitable (stop_reason=%s, %d tokens de sortie). Fin du texte :\n%s",
                       msg.stop_reason, msg.usage.output_tokens, text[-1500:])
             raise
+
+
+def _nl(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def generate_edition(items, model, prompt_tpl, date_label, api_key):
+    client = Anthropic(api_key=api_key, timeout=300.0, max_retries=2)
+    all_nums = list(range(1, len(items) + 1))
+    data = _ask(client, model, _build_prompt(prompt_tpl, items, all_nums, date_label), len(items))
+    raw_items = list(data.get("items", []))
+    skipped = {_nl(s.get("nl")): s.get("reason", "") for s in data.get("skipped", [])
+               if isinstance(s, dict)}
+
+    # Aucune newsletter ne doit être oubliée : on relance sur celles ni traitées ni écartées.
+    covered = {_nl(it.get("nl")) for it in raw_items if isinstance(it, dict)} | set(skipped)
+    missing = [i for i in all_nums if i not in covered]
+    if missing:
+        log.warning("Newsletter(s) oubliée(s) par le modèle : %s — nouvel appel.",
+                    ", ".join(items[i - 1]["source"] for i in missing))
+        extra = _ask(client, model, _build_prompt(prompt_tpl, items, missing, date_label), len(missing))
+        raw_items += [it for it in extra.get("items", [])
+                      if isinstance(it, dict) and _nl(it.get("nl")) in missing]
+        skipped.update({_nl(s.get("nl")): s.get("reason", "") for s in extra.get("skipped", [])
+                        if isinstance(s, dict) and _nl(s.get("nl")) in missing})
+    for i, reason in sorted((k, v) for k, v in skipped.items() if k in all_nums):
+        log.info("  écartée : %s (%s)", items[i - 1]["source"], reason)
+
     out = []
-    for it in data.get("items", []):
+    for it in raw_items:
         if isinstance(it, dict) and it.get("title"):
-            out.append({"source": str(it.get("source", "")).strip(),
+            nl = _nl(it.get("nl"))
+            out.append({"nl": nl if nl in all_nums else len(items) + 1,
+                        "source": str(it.get("source", "")).strip(),
                         "title": str(it.get("title", "")).strip(),
                         "url": str(it.get("url", "")).strip(),
                         "why": str(it.get("why", "")).strip()})
-    # Les promos en fin d'édition, quoi qu'ait fait le modèle (tri stable : l'ordre est gardé).
-    out.sort(key=lambda it: it["why"].startswith("**Promo"))
+    # Ordre d'arrivée des newsletters, promos en fin d'édition (tri stable).
+    out.sort(key=lambda it: (it["why"].startswith("**Promo"), it["nl"]))
     return {"lede": str(data.get("lede", "")).strip(), "items": out}
 
 

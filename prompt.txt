@@ -36,10 +36,18 @@ For each item:
 For the edition: "lede" = one punchy sentence giving the day's through-line. Sober,
 no superlatives, in English.
 
+Every newsletter must be accounted for: each newsletter number appears either in
+"items" (via "nl") or in "skipped" (pure pitch only). Nothing else may be left out:
+a transcript, a report, an interview or an analysis is real content, keep it.
+
 Reply ONLY with a valid JSON object, no text around it:
 {
   "lede": "…",
   "items": [
-    { "source": "…", "title": "…", "url": "https://…", "why": "**Why it matters:** …" }
+    { "nl": 1, "source": "…", "title": "…", "url": "https://…", "why": "**Why it matters:** …" }
+  ],
+  "skipped": [
+    { "nl": 7, "reason": "pure discount pitch" }
   ]
 }
+"nl" is the newsletter number shown in its "--- Newsletter N ---" header.
