@@ -38,3 +38,15 @@ timeout 300 docker run --rm \
 mkdir -p "$DEPLOY"
 rsync -a --delete "$SITE/_site/" "$DEPLOY/"
 echo "Déployé vers $DEPLOY"
+
+# 4) Versionner les posts générés et pousser sur GitHub.
+#    Un échec ici (réseau, GitHub) ne fait pas échouer le job : le site est déjà déployé,
+#    et le post sera rattrapé au prochain run (git add prend tout ce qui n'est pas commité).
+if [[ -n "$(git -C "$SITE" status --porcelain -- _posts)" ]]; then
+    {
+        git -C "$SITE" add -- _posts &&
+        git -C "$SITE" commit -q -m "Édition du $(date +%Y-%m-%d)${1:+ ($1)}" -- _posts &&
+        timeout 120 git -C "$SITE" push -q &&
+        echo "Posts commités et poussés."
+    } || echo "Attention : commit/push des posts échoué (sera retenté au prochain run)." >&2
+fi
