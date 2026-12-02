@@ -15,3 +15,8 @@ weekly:
   title: "Zeteo of the week"
   sources:
     - "zeteo"
+
+# Lien de repli par newsletter, quand le mail n'offre aucune version web publique.
+# Correspondance par sous-chaîne de l'expéditeur (adresse ou nom), insensible à la casse.
+links:
+  "tldrnewsletter.com": "https://tldr.tech/"

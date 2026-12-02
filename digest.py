@@ -12,6 +12,8 @@ Basé sur le pipeline d'Andy (Docker + imap-tools + SDK anthropic + état SQLite
 """
 
 import argparse
+import base64
+import html
 import json
 import logging
 import os
@@ -19,6 +21,9 @@ import re
 import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import yaml
 from dotenv import load_dotenv
@@ -85,17 +90,42 @@ def source_name(msg):
 _CANON_RE = re.compile(r"View this post on the web at\s+(https?://\S+)", re.I)
 _HREF_RE = re.compile(r"<a\b[^>]*?href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", re.I | re.S)
 _WEBVIEW_RE = re.compile(r"browser|navigateur|web.?version|version (web|en ligne)|en ligne|"
-                         r"online|view (it|this|on)|read (it |this |the )?on|lire dans l", re.I)
+                         r"online|view (it|this|on)|read (it |this |the )?on|this issue|lire dans l", re.I)
 _SUBSTACK_APP_RE = re.compile(r"https://open\.substack\.com/pub/([\w-]+)/p/([\w-]+)")
 _POST_RE = re.compile(r"https?://[\w.-]+/p/[\w-]+")
 # Liens de tracking / redirection : propres à l'abonné, jamais publiés.
-_TRACKING_RE = re.compile(r"click|track|redirect|/ls/|/mk/cl/|civicrm|link\.mail|//url\d|"
-                          r"list-manage|sendgrid|mailgun|/c/", re.I)
+_TRACKING_RE = re.compile(r"click|track|redirect|/ls/|/mk/|/m/ml/|civicrm|link\.e?mail|//url\d|"
+                          r"list-manage|sendgrid|mailgun|brevo|sendibm|sendinblue|convertkit|"
+                          r"/api/|/c/", re.I)
+
+
+_EMBEDDED_RE = re.compile(r"https?(?::|%3A)%2F%2F[^&/\s]+|https?://[^&\s]+", re.I)  # TLDR…
+_B64_URL_RE = re.compile(r"aHR0c[A-Za-z0-9+/_-]+=*")                        # ConvertKit
+_NOTE_RE = re.compile(r"https://substack\.com/@[\w-]+/note/[\w-]+")
+_UNSUB_RE = re.compile(r"unsub|d[ée]sinscri|opt.?out|preferences|profile", re.I)
+LINK_OVERRIDES = {}   # config.yaml `links` : sous-chaîne d'expéditeur → URL de repli
+_GENERIC_DOMAINS = {"substack.com", "gmail.com", "googlemail.com", "outlook.com", "beehiiv.com",
+                    "mailchimp.com", "convertkit.com", "kit.com", "ghost.io"}
+
+
+def _unwrap(url):
+    """Lien de tracking qui embarque la vraie URL (encodée ou en base64) → cette URL."""
+    m = _EMBEDDED_RE.search(url, 8)          # 8 : on saute le schéma du lien lui-même
+    if m:
+        return urllib.parse.unquote(m.group(0))
+    for seg in _B64_URL_RE.findall(url):
+        try:
+            dec = base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if re.match(r"https?://\S+$", dec):
+            return dec
+    return url
 
 
 def _clean(url):
     """URL publiable : sans query/fragment, ou None si lien de tracking."""
-    url = url.strip().rstrip(">).,")
+    url = _unwrap(html.unescape(url.strip()).rstrip(">).,"))
     m = _SUBSTACK_APP_RE.match(url)
     if m:
         return f"https://{m.group(1)}.substack.com/p/{m.group(2)}"
@@ -103,6 +133,82 @@ def _clean(url):
     if not url.startswith("http") or _TRACKING_RE.search(url):
         return None
     return url
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _resolve(url, max_hops=5):
+    """Suit les redirections d'un lien de tracking jusqu'à la première URL publiable.
+
+    N'est appelé que sur le lien « version web » (jamais un lien de désinscription) ;
+    on lit l'en-tête Location sans charger la page finale."""
+    for _ in range(max_hops):
+        try:
+            _OPENER.open(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}),
+                         timeout=10).close()
+            return None                       # 200 sur le tracker lui-même : rien à en tirer
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location") if 300 <= e.code < 400 else None
+            if not loc:
+                return None
+            url = urllib.parse.urljoin(url, loc)
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+        clean = _clean(url)
+        if clean:
+            return clean
+    return None
+
+
+def _alive(url):
+    """Faux seulement si le site répond clairement « introuvable / interdit sans session »."""
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}),
+                               timeout=10).close()
+    except urllib.error.HTTPError as e:
+        return e.code not in (400, 401, 404, 410)
+    except (urllib.error.URLError, OSError, ValueError):
+        pass                                  # réseau capricieux : on garde le lien
+    return True
+
+
+def _reg_domain(host):
+    parts = host.lower().split(".")
+    n = 3 if len(parts) > 2 and len(parts[-1]) == 2 and parts[-2] in {"co", "org", "com", "ac", "gov", "net"} else 2
+    return ".".join(parts[-n:])
+
+
+def _sender_domain(msg):
+    """Domaine réel de l'expéditeur (les alias SimpleLogin/Passinbox l'écrivent dans le nom)."""
+    name = msg.from_values.name if msg.from_values else ""
+    m = re.search(r"\bat\s+([\w-]+(?:\.[\w-]+)+)\s*$", name or "")
+    addr = m.group(1) if m else (msg.from_ or "").rsplit("@", 1)[-1]
+    return _reg_domain(addr) if "." in addr else ""
+
+
+def _homepage(msg):
+    """Repli : page d'accueil du site de l'expéditeur (lien direct présent dans le mail, sinon le domaine)."""
+    sender = ((msg.from_ or "") + " " + (msg.from_values.name if msg.from_values else "")).lower()
+    for key, url in LINK_OVERRIDES.items():
+        if key.lower() in sender:
+            return url
+    dom = _sender_domain(msg)
+    if not dom or dom in _GENERIC_DOMAINS or dom in ("simplelogin.co", "passinbox.com"):
+        return ""
+    hosts = []
+    for href, _ in _HREF_RE.findall(msg.html or ""):
+        url = _clean(href)
+        host = url.split("/")[2].lower() if url else ""
+        if host and _reg_domain(host) == dom and not _UNSUB_RE.search(url):
+            hosts.append(host)
+    best = min(hosts, key=lambda h: (h not in (dom, "www." + dom), len(h)), default="www." + dom)
+    return f"https://{best}/"
 
 
 def extract_text(msg):
@@ -123,13 +229,27 @@ def canonical_url(msg):
         m = _CANON_RE.search(body)
         if m and _clean(m.group(1)):
             return _clean(m.group(1))
-    for href, label in _HREF_RE.findall(msg.html or ""):
+    links = _HREF_RE.findall(msg.html or "")
+    webview = []
+    for href, label in links:
         label = re.sub(r"<[^>]+>", " ", label)
-        if _WEBVIEW_RE.search(label) or _SUBSTACK_APP_RE.match(href):
-            url = _clean(href)
-            if url:
-                return url
-    # Dernier recours : lien direct vers un post (format /p/<slug> : Substack, Beehiiv, Ghost).
+        if _UNSUB_RE.search(label) or _UNSUB_RE.search(href):
+            continue
+        if _SUBSTACK_APP_RE.match(href):
+            return _clean(href)
+        if _WEBVIEW_RE.search(label):
+            webview.append(html.unescape(href))
+    # Lien « version web » : direct, encodé dans le tracker (TLDR, ConvertKit), ou caché
+    # derrière une redirection (Nikkei, Intelligence Online…) qu'on suit alors.
+    for href in webview[:3]:
+        url = _clean(href) or _resolve(href)
+        if url and _alive(url):
+            return url
+    # Digest de Substack Notes : lien vers la première note.
+    m = _NOTE_RE.search(msg.html or msg.text or "")
+    if m:
+        return m.group(0)
+    # Lien direct vers un post (format /p/<slug> : Substack, Beehiiv, Ghost).
     # On n'accepte que le domaine de l'expéditeur (pas un article d'un autre site cité).
     sender = re.sub(r"[^a-z0-9]", "", (msg.from_ or "").lower())
     for href in _POST_RE.findall((msg.text or "") + (msg.html or "")):
@@ -138,7 +258,7 @@ def canonical_url(msg):
         label = re.sub(r"[^a-z0-9]", "", re.sub(r"^www\.", "", host).split(".")[0])
         if url and len(label) >= 4 and label in sender:
             return url
-    return ""
+    return _homepage(msg)
 
 
 def _extract_json(raw):
@@ -379,6 +499,7 @@ def main():
     load_dotenv()
     with open(CONFIG_FILE) as f:
         config = yaml.safe_load(f)
+    LINK_OVERRIDES.update(config.get("links") or {})
     with open(PROMPT_FILE) as f:
         prompt_tpl = f.read()
 
