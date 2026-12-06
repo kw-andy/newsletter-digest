@@ -296,7 +296,7 @@ def _build_prompt(prompt_tpl, items, numbers, date_label):
 def _ask(client, model, prompt, n):
     """Un appel au modèle → dict JSON ; un nouvel essai si la réponse est inexploitable."""
     for attempt in (1, 2):
-        msg = client.messages.create(model=model, max_tokens=min(16000, 1000 + 450 * n),
+        msg = client.messages.create(model=model, max_tokens=min(32000, 4000 + 900 * n),
                                      messages=[{"role": "user", "content": prompt}])
         text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
         try:
