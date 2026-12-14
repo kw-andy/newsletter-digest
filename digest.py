@@ -14,6 +14,7 @@ Basé sur le pipeline d'Andy (Docker + imap-tools + SDK anthropic + état SQLite
 import argparse
 import base64
 import html
+import http.client
 import json
 import logging
 import os
@@ -158,7 +159,7 @@ def _resolve(url, max_hops=5):
             if not loc:
                 return None
             url = urllib.parse.urljoin(url, loc)
-        except (urllib.error.URLError, OSError, ValueError):
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
             return None
         clean = _clean(url)
         if clean:
@@ -173,7 +174,7 @@ def _alive(url):
                                timeout=10).close()
     except urllib.error.HTTPError as e:
         return e.code not in (400, 401, 404, 410)
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         pass                                  # réseau capricieux : on garde le lien
     return True
 
